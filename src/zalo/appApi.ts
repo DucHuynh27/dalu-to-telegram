@@ -14,6 +14,7 @@ import path from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 import axios from 'axios';
 import { config } from '../config.js';
+import { writePrivateJsonFileSync } from '../utils/privateFile.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -58,6 +59,46 @@ function _reloadAppSession(): AppSession | null {
 /** Call this after a new /loginapp to reload the session from disk. */
 export function invalidateAppSession(): void {
   _session = undefined;
+}
+
+/**
+ * Persist app-session.json from a live zca-js API instance.
+ *
+ * The PC App QR flow (/loginapp) can end up with a zpw_sek that
+ * wpa.chat.zalo.me rejects ("zpw_sek bị thiếu hoặc không đúng"). A Web QR
+ * session, however, exposes a valid cookie jar and matching encryption key via
+ * `api.getContext()`. Deriving the app session from that live context keeps
+ * the PC App API usable without a second QR flow.
+ */
+export function persistAppSessionFromApi(api: unknown): boolean {
+  try {
+    const getContext = (api as { getContext?: () => unknown }).getContext;
+    if (typeof getContext !== 'function') return false;
+    const ctx = getContext.call(api) as {
+      secretKey?: string | null;
+      imei?: string;
+      cookie?: {
+        serializeSync?: () => { cookies?: Array<{ key: string; value: string; domain: string }> };
+      };
+    };
+    if (!ctx?.secretKey) return false;
+
+    const raw = ctx.cookie?.serializeSync?.().cookies ?? [];
+    const cookies = raw.map(c => ({ name: c.key, value: c.value, domain: 'zaloapp.com' }));
+    const appSession = {
+      zpw_enk: ctx.secretKey,
+      imei:    ctx.imei ?? '',
+      cookies,
+    };
+    const p = path.join(path.dirname(config.zalo.credentialsPath), 'app-session.json');
+    writePrivateJsonFileSync(p, appSession);
+    invalidateAppSession();
+    console.log(`[AppSession] derived from Zalo session → ${p} (${cookies.length} cookies)`);
+    return true;
+  } catch (err) {
+    console.warn('[AppSession] failed to persist from session:', err);
+    return false;
+  }
 }
 
 /**

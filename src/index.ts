@@ -1,6 +1,7 @@
 import { getZaloApi, resetZaloApi } from './zalo/client.js';
 import { CloseReason, ThreadType } from 'zca-js';
 import { setupZaloHandler } from './zalo/handler.js';
+import { persistAppSessionFromApi } from './zalo/appApi.js';
 import { tgBot, syncTelegramCommands } from './telegram/bot.js';
 import { setupTelegramHandler } from './telegram/handler.js';
 import { config } from './config.js';
@@ -52,6 +53,7 @@ async function startZalo(
   isReconnect = false,
 ): Promise<void> {
   _activeZaloApi = api;
+  persistAppSessionFromApi(api);
   if (!isReconnect) void pruneLeftGroupTopics(api);
   await setupZaloHandler(api);
   if (isReconnect) {

@@ -15,7 +15,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync } from 'node:fs';
 import axios, { type AxiosInstance } from 'axios';
 import { Zalo } from 'zca-js';
 import { imageSizeFromFile } from 'image-size/fromFile';
@@ -23,6 +23,7 @@ import { statSync } from 'node:fs';
 import { config } from '../config.js';
 import { writePrivateJsonFileSync } from '../utils/privateFile.js';
 import { createSharedTempPath, prepareSharedTempFile } from '../utils/sharedTemp.js';
+import { persistAppSessionFromApi } from './appApi.js';
 import type { ZaloAPI } from './types.js';
 import type { QRLoginHooks } from './client.js';
 
@@ -217,6 +218,13 @@ export async function triggerAppLogin(hooks: AppLoginHooks = {}): Promise<ZaloAP
     if (loginController.signal.aborted) throw new Error('App QR login cancelled');
   };
 
+  // Keep the previously-saved (usually Web QR) session so a failing PC App
+  // login cannot overwrite a working credentials.json with a bad zpw_sek.
+  let previousCredentialsRaw: string | null = null;
+  try {
+    previousCredentialsRaw = readFileSync(config.zalo.credentialsPath, 'utf8');
+  } catch { /* first login — no previous credentials */ }
+
   try {
   const jar     = new CookieJar();
   const session = createSession(jar);
@@ -341,25 +349,9 @@ export async function triggerAppLogin(hooks: AppLoginHooks = {}): Promise<ZaloAP
   // ── Step 4: Hydrate zca-js ────────────────────────────────────────────────────
   const cookies = jar.toZcaFormat();
   const credentials = { imei, cookie: cookies, userAgent: PC_UA };
-
-  // Persist so the bridge can auto-login on next restart. Session files are
-  // authentication material, so keep them owner-readable only where supported.
-  writePrivateJsonFileSync(config.zalo.credentialsPath, credentials);
-  console.log(`[AppLogin] Credentials saved → ${config.zalo.credentialsPath}`);
-
-  // Save app-session.json with zpw_enk + raw zaloapp.com cookies for direct PC App API calls
   const zpwEnk = String(loginData['zpw_enk'] ?? '');
   const dkey   = String(loginData['dkey'] ?? '');
-  if (zpwEnk) {
-    const appSessionPath = path.join(path.dirname(config.zalo.credentialsPath), 'app-session.json');
-    writePrivateJsonFileSync(appSessionPath, {
-      zpw_enk: zpwEnk,
-      dkey: dkey || undefined,
-      imei,
-      cookies: jar.toRawPairs(),
-    });
-    console.log(`[AppLogin] App session saved → ${appSessionPath}`);
-  }
+  console.log(`[AppLogin] cookies captured: ${jar.toRawPairs().map(c => `${c.name}@${c.domain}`).join(', ') || '(none)'}`);
 
   const zalo = new Zalo({
     logging:     false,
@@ -374,8 +366,39 @@ export async function triggerAppLogin(hooks: AppLoginHooks = {}): Promise<ZaloAP
     },
   });
 
-  const api = await zalo.login(credentials as Parameters<typeof zalo.login>[0]) as ZaloAPI;
-  console.log('[AppLogin] zca-js login successful ✓');
+  let api: ZaloAPI;
+  try {
+    api = await zalo.login(credentials as Parameters<typeof zalo.login>[0]) as ZaloAPI;
+    console.log('[AppLogin] zca-js login successful ✓');
+
+    // Persist only after the session has been verified. Writing before login
+    // used to overwrite a working Web QR session with an invalid App session.
+    writePrivateJsonFileSync(config.zalo.credentialsPath, credentials);
+    console.log(`[AppLogin] Credentials saved → ${config.zalo.credentialsPath}`);
+
+    if (zpwEnk) {
+      const appSessionPath = path.join(path.dirname(config.zalo.credentialsPath), 'app-session.json');
+      writePrivateJsonFileSync(appSessionPath, {
+        zpw_enk: zpwEnk,
+        dkey: dkey || undefined,
+        imei,
+        cookies: jar.toRawPairs(),
+      });
+      console.log(`[AppLogin] App session saved → ${appSessionPath}`);
+    }
+  } catch (err) {
+    // Zalo's PC App QR flow can return a zpw_sek that the chat gateway rejects
+    // ("zpw_sek bị thiếu hoặc không đúng"). Fall back to the already-valid Web
+    // QR session instead of breaking the bridge, and rebuild app-session.json
+    // from that session's live context so the PC App API keeps working.
+    console.warn('[AppLogin] PC App login failed, trying saved Web session:', err);
+    if (!previousCredentialsRaw) throw err;
+    const previous = JSON.parse(previousCredentialsRaw) as Parameters<typeof zalo.login>[0];
+    api = await zalo.login(previous) as ZaloAPI;
+    persistAppSessionFromApi(api);
+    console.log('[AppLogin] Recovered using saved Web session; app-session refreshed from it');
+  }
+
   await hooks.onSuccess?.().catch(console.error);
   return api;
   } finally {
